@@ -1,0 +1,20 @@
+{
+  "name": "cue-huddle",
+  "version": "0.2.0",
+  "description": "Share one idea across several Claude sessions; each person's turns run on their own account",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "relayUrl": {
+      "type": "string",
+      "title": "Huddle relay address",
+      "description": "Where rooms are kept. Your team gives you this address.",
+      "default": "https://huddle.cueapplications.com"
+    },
+    "displayName": {
+      "type": "string",
+      "title": "Your name in huddles",
+      "description": "How teammates see you. /huddle name changes it too.",
+      "default": ""
+    }
+  }
+}

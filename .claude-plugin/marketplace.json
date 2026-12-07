@@ -1,0 +1,6 @@
+{
+  "name": "cue-huddle",
+  "owner": { "name": "Cue Applications LLC" },
+  "description": "Cue Huddle: work on the same thing with Cue Applications, each person on their own Claude account",
+  "plugins": [{ "name": "cue-huddle", "source": "./" }]
+}
