@@ -1,6 +1,6 @@
 {
   "name": "cue-huddle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Share one idea across several Claude sessions; each person's turns run on their own account",
   "types": "./types/index.d.ts",
   "userConfig": {

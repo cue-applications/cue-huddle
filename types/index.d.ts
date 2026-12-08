@@ -3,8 +3,21 @@ export type Post = {
   at: number
   memberId: string
   author: string
-  kind: 'turn' | 'message' | 'system' | 'handoff'
+  kind: 'turn' | 'message' | 'system' | 'handoff' | 'file'
   text: string
+  /** On a 'file' post: the shared document's id. */
+  fileId?: string
+}
+
+/** A document a member shared with the room, as the relay lists it. */
+export type SharedFile = {
+  id: string
+  name: string
+  type: string
+  size: number
+  sha256: string
+  author: string
+  at: number
 }
 
 export type Member = { id: string; name: string; lastSeenAt: number }
@@ -22,6 +35,8 @@ export type Seat = {
 export type RoomView = {
   members: Member[]
   posts: Post[]
+  /** Documents shared in the room, oldest first. Absent in a view stored before v0.3.0. */
+  files?: SharedFile[]
   /** Highest seq read from the relay. */
   seq: number
   /** Highest seq already handed to this session's Claude. */

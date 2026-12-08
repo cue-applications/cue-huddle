@@ -1,7 +1,20 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { buildContext, CONTEXT_CHAR_CAP, formatTurnPost, HANDOFF_MARK, parseCommand, scrubSecrets, unseenPosts } from '../hooks/huddle'
-import type { Post } from '../types'
+import {
+  base64Bytes,
+  buildContext,
+  CONTEXT_CHAR_CAP,
+  findSharedFile,
+  formatTurnPost,
+  HANDOFF_MARK,
+  numberedName,
+  parseCommand,
+  safeFileName,
+  scrubSecrets,
+  shareBlockReason,
+  unseenPosts,
+} from '../hooks/huddle'
+import type { Post, SharedFile } from '../types'
 
 // Fake keys for the scrubber, built at run time so no file holds a key-shaped string
 // (secret scanners flag those, even fakes).
@@ -90,7 +103,17 @@ function fakeRelay(on: any) {
   const add = (memberId: string, author: string, kind: Post['kind'], text: string) =>
     posts.push({ seq: ++seq, at: 0, memberId, author, kind, text })
   const answer = (value: unknown) => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify(value) } })
-  const room: any = { id: 'r1', code: 'ABC-DEF', name: 'Acme redesign', lastHandoffSeq: null, members: [{ id: 'q', name: 'Sam', lastSeenAt: 0 }] }
+  const room: any = { id: 'r1', code: 'ABC-DEF', name: 'Acme redesign', lastHandoffSeq: null, members: [{ id: 'q', name: 'Sam', lastSeenAt: 0 }], files: [] }
+  const blobs: Record<string, string> = {}
+  // A document a teammate shared from their own session.
+  const shareAs = (author: string, name: string, text: string) => {
+    const data = btoa(text)
+    const file = { id: `f${room.files.length + 1}`, name, type: 'text/plain', size: text.length, sha256: 'x', author, at: 0 }
+    room.files.push(file)
+    blobs[file.id] = data
+    add('b', author, 'file', `${author} shared "${name}". File id: ${file.id}`)
+    return file
+  }
 
   on('http.fetch', (_: unknown, e: any) => {
     const url = new URL(e.url)
@@ -115,16 +138,31 @@ function fakeRelay(on: any) {
       return answer({ post: posts.at(-1) })
     }
     if (url.pathname === '/rooms/r1/leave') return answer({ ok: true })
+    if (url.pathname === '/rooms/r1/files' && body) {
+      const file = { id: `f${room.files.length + 1}`, name: body.name, type: body.type, size: base64Bytes(body.data), sha256: 'x', author: 'Sam', at: 0 }
+      room.files.push(file)
+      blobs[file.id] = body.data
+      add('q', 'Sam', 'file', `Sam shared "${file.name}". File id: ${file.id}`)
+      return answer({ file, post: posts.at(-1) })
+    }
+    const fileMatch = url.pathname.match(/^\/rooms\/r1\/files\/(\w+)$/)
+    if (fileMatch) {
+      const file = room.files.find((f: SharedFile) => f.id === fileMatch[1])
+      return file ? answer({ file, data: blobs[file.id] }) : { value: { status: 404, ok: false, headers: {}, text: '{"message":"gone"}' } }
+    }
     return { value: { status: 404, ok: false, headers: {}, text: '{"message":"no"}' } }
   })
-  return { calls, add, posts, room }
+  return { calls, add, posts, room, blobs, shareAs }
 }
 
-function engineBeneath(on: any, store: Record<string, unknown> = {}) {
+function engineBeneath(on: any, store: Record<string, unknown> = {}, opts: { refuseCommand?: boolean } = {}) {
   const prompts: any[] = []
   const clock = mock.clock(on)
   mock.store(on, store)
-  on('command.register', () => ({ value: { command: 'huddle' } }))
+  on('command.register', () => {
+    if (opts.refuseCommand) throw new Error('"/huddle" refused: it is the plugin\'s /other:huddle')
+    return { value: { command: 'huddle' } }
+  })
   const tools: any[] = []
   on('tool.register', (_: unknown, e: any) => (tools.push(e), { value: { tool: `mcp__cue-huddle__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -354,7 +392,16 @@ test('his Claude starts a huddle, posts, and hands off with tools: no commands t
   const engine = engineBeneath(on)
   const registered = engine.tools
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  expect(registered.map(t => t.name)).toEqual(['huddle_start', 'huddle_join', 'huddle_say', 'huddle_status', 'huddle_handoff', 'huddle_leave'])
+  expect(registered.map(t => t.name)).toEqual([
+    'huddle_start',
+    'huddle_join',
+    'huddle_say',
+    'huddle_status',
+    'huddle_handoff',
+    'huddle_leave',
+    'huddle_share_file',
+    'huddle_save_file',
+  ])
   expect(registered.every(t => t.isDeferred === false)).toBe(true)
 
   const started = await callTool($, 'huddle_start', { name: 'Alex', topic: 'Acme welcome' })
@@ -439,4 +486,178 @@ test('/huddle handoff whose note comes back empty says so and keeps the seat', a
   expect(engine.toasts.some(t => t.includes('came back empty'))).toBe(true)
   expect(relay.calls.some(c => c.body?.kind === 'handoff')).toBe(false)
   expect((await huddle($, '')).text).toContain('ABC-DEF')
+})
+
+// ---- shared documents ------------------------------------------------------
+
+test('documents: secret files are refused by any name they go by', async () => {
+  expect(shareBlockReason('notes/plan.md')).toBe(null)
+  expect(shareBlockReason('report.pdf', 'C:\\Users\\a\\Docs\\report.pdf')).toBe(null)
+  for (const bad of ['.env', '.env.local', 'C:\\Users\\a\\.ssh\\config', '/home/a/.aws/config', 'server.pem', 'id_ed25519', '.npmrc', 'credentials.json', 'C:\\Users\\a\\.cue-huddle-keys.json', 'service-account-prod.json']) {
+    expect(shareBlockReason(bad)).toContain("won't share")
+  }
+  // A harmless-looking link to a key file is refused by where it points.
+  expect(shareBlockReason('notes.txt', '/home/a/.ssh/id_rsa')).toContain("won't share")
+})
+
+test('documents: names are made safe to save, and a taken name is numbered', async () => {
+  expect(safeFileName('../../evil/plan.md')).toBe('plan.md')
+  expect(safeFileName('C:\\x\\Q4 plan.docx')).toBe('Q4 plan.docx')
+  expect(safeFileName('..hidden')).toBe('hidden')
+  expect(safeFileName('a<b>:c?.txt')).toBe('abc.txt')
+  expect(safeFileName('CON.txt')).toBe('_CON.txt')
+  expect(safeFileName('...')).toBe('shared-document')
+  expect(numberedName('plan.md', 2)).toBe('plan (2).md')
+  expect(numberedName('README', 3)).toBe('README (3)')
+  expect(base64Bytes(btoa('hello'))).toBe(5)
+  expect(base64Bytes(btoa('hell'))).toBe(4)
+  expect(base64Bytes(btoa('hel'))).toBe(3)
+})
+
+test('documents: found by id, exact name, or part of a name, newest first', async () => {
+  const f = (id: string, name: string): SharedFile => ({ id, name, type: '', size: 1, sha256: '', author: 'A', at: 0 })
+  const files = [f('f1', 'Plan.md'), f('f2', 'Budget.xlsx'), f('f3', 'plan.md')]
+  expect(findSharedFile(files, 'f2')?.name).toBe('Budget.xlsx')
+  expect(findSharedFile(files, 'plan.md')?.id).toBe('f3')
+  expect(findSharedFile(files, 'budget')?.id).toBe('f2')
+  expect(findSharedFile(files, 'nope')).toBe(null)
+  // Part of a name that two documents share picks neither.
+  expect(findSharedFile([f('a', 'plan.md'), f('b', 'plan-old-draft.md')], 'plan')).toBe(null)
+  expect(findSharedFile([f('a', 'plan.md'), f('b', 'plan-old-draft.md')], 'draft')?.id).toBe('b')
+  expect(parseCommand('share "My Docs/plan.md"')).toEqual({ kind: 'share', path: 'My Docs/plan.md' })
+  expect(parseCommand('save plan.md')).toEqual({ kind: 'save', file: 'plan.md' })
+})
+
+// A fake disk beneath the mod: what $.fs reads, stats and writes.
+// The engine hands hooks absolute paths; the tests name them from the mod's folder.
+const rel = (path: string) => path.replace(/\\/g, '/').replace(/^.*?\/plugin\//, '')
+
+// links: a name that is a symbolic link, and the real path it lands on (its content is the target's).
+function fakeDisk(on: any, files: Record<string, string> = {}, dirs: string[] = [], links: Record<string, string> = {}) {
+  const written: Record<string, string> = {}
+  const content = (at: string) => files[at] ?? (links[at] !== undefined ? 'SECRET KEY MATERIAL' : undefined)
+  on('fs.stat', (_: unknown, e: any) => {
+    const at = rel(e.path)
+    const realPath = e.resolve ? (links[at] ?? `/home/alex/work/${at}`) : undefined
+    if (dirs.includes(at)) return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, realPath } }
+    const text = content(at)
+    if (text === undefined) throw new Error('ENOENT')
+    return { value: { kind: 'file', size: text.length, mtimeMs: 0, isLink: at in links, realPath } }
+  })
+  on('fs.read', (_: unknown, e: any) => ({ value: { base64: btoa(content(rel(e.path)) ?? '') } }))
+  on('fs.write', (_: unknown, e: any) => {
+    const at = rel(e.path)
+    if (at in files || at in written) return { value: { isSet: false, version: 1 } }
+    written[at] = atob(e.base64)
+    return { value: { isSet: true, version: 1 } }
+  })
+  return { written }
+}
+
+test('his Claude shares a document, and a teammate saves one without replacing a file', async ($, on) => {
+  const relay = fakeRelay(on)
+  engineBeneath(on, { displayName: 'Sam' })
+  const disk = fakeDisk(on, { 'docs/plan.md': '# Plan\nStep 1', 'huddle-files/budget.csv': 'old' })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await callTool($, 'huddle_start', { name: 'Sam' })
+
+  const shared = await callTool($, 'huddle_share_file', { path: 'docs/plan.md' })
+  expect(shared.result).toContain('Shared "plan.md"')
+  const up = relay.calls.find(c => c.url === '/rooms/r1/files')
+  expect(up?.body).toEqual({ name: 'plan.md', type: 'text/markdown', data: btoa('# Plan\nStep 1') })
+  expect(up?.auth).toBe('Bearer tok-q')
+
+  // Alex shares a CSV whose name is already taken here.
+  relay.shareAs('Alex', 'budget.csv', 'a,b\n1,2')
+  const status = await callTool($, 'huddle_status')
+  expect(status.result).toContain('budget.csv')
+  const saved = await callTool($, 'huddle_save_file', { file: 'budget' })
+  expect(saved.result).toContain('huddle-files/budget (2).csv')
+  expect(disk.written['huddle-files/budget (2).csv']).toBe('a,b\n1,2')
+  expect(disk.written['huddle-files/budget.csv']).toBe(undefined) // the old file stays
+
+  // To a folder, or to a full path the person named.
+  const toDir = await callTool($, 'huddle_save_file', { file: 'f2', to: 'out/' })
+  expect(toDir.result).toContain('out/budget.csv')
+  const toPath = await callTool($, 'huddle_save_file', { file: 'f2', to: 'reports/q4.csv' })
+  expect(toPath.result).toContain('reports/q4.csv')
+  expect(disk.written['reports/q4.csv']).toBe('a,b\n1,2')
+  // A new folder named without a slash is a folder, not a file name.
+  const toNewDir = await callTool($, 'huddle_save_file', { file: 'f2', to: 'archive' })
+  expect(disk.written['archive/budget.csv']).toBe('a,b\n1,2')
+  expect(toNewDir.result).toContain('archive/budget.csv')
+})
+
+test('documents: nothing leaves the machine for a secret, missing, folder or oversized file', async ($, on) => {
+  const relay = fakeRelay(on)
+  engineBeneath(on, { displayName: 'Sam' })
+  fakeDisk(on, { '.env': 'SECRET=1', 'big.pdf': 'x'.repeat(2.5 * 1024 * 1024 + 1), 'empty.txt': '' }, ['docs'])
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await callTool($, 'huddle_start', { name: 'Sam' })
+  expect((await callTool($, 'huddle_share_file', { path: '.env' })).result).toContain("won't share")
+  expect((await callTool($, 'huddle_share_file', { path: 'nope.md' })).result).toContain("no file at")
+  expect((await callTool($, 'huddle_share_file', { path: 'docs' })).result).toContain('not a file')
+  expect((await callTool($, 'huddle_share_file', { path: 'big.pdf' })).result).toContain('up to 2.5 MB')
+  expect((await callTool($, 'huddle_share_file', { path: 'empty.txt' })).result).toContain('empty')
+  expect(relay.calls.some(c => c.url === '/rooms/r1/files')).toBe(false)
+})
+
+test('documents: a file post reaches the next prompt framed as save-only-when-asked', async ($, on) => {
+  const relay = fakeRelay(on)
+  const engine = engineBeneath(on, { displayName: 'Sam' })
+  fakeDisk(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await huddle($, 'start x')
+  relay.shareAs('Alex', 'plan.md', 'hi')
+  await submit($, 'anything new?')
+  const block = engine.prompts.at(-1).context?.[0] ?? ''
+  expect(block).toContain('kind="file"')
+  expect(block).toContain('only when they ask')
+  // Not in a room: saving says so instead of failing.
+  await huddle($, 'leave')
+  expect((await callTool($, 'huddle_save_file', { file: 'plan.md' })).result).toContain('Not in a huddle')
+})
+
+test('a refused /huddle command still leaves every tool working', async ($, on) => {
+  const relay = fakeRelay(on)
+  const engine = engineBeneath(on, {}, { refuseCommand: true })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect(engine.tools.length).toBe(8)
+  expect(engine.toasts.some(t => t.includes('/huddle command is unavailable'))).toBe(true)
+  const started = await callTool($, 'huddle_start', { name: 'Alex' })
+  expect(started.result).toContain('Join code: ABC-DEF')
+  expect(relay.calls.length > 0).toBe(true)
+})
+
+test('documents: a link to a key file is refused by where it lands, and nothing is sent', async ($, on) => {
+  const relay = fakeRelay(on)
+  engineBeneath(on, { displayName: 'Sam' })
+  fakeDisk(on, {}, [], { 'notes.txt': '/home/alex/.ssh/id_rsa', 'config': '/home/alex/.ssh/config' })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await callTool($, 'huddle_start', { name: 'Sam' })
+  expect((await callTool($, 'huddle_share_file', { path: 'notes.txt' })).result).toContain("won't share")
+  expect((await callTool($, 'huddle_share_file', { path: 'config' })).result).toContain("won't share")
+  expect(relay.calls.some(c => c.url === '/rooms/r1/files')).toBe(false)
+})
+
+test('documents: a path whose real location cannot be checked is not shared', async ($, on) => {
+  const relay = fakeRelay(on)
+  engineBeneath(on, { displayName: 'Sam' })
+  on('fs.stat', () => ({ value: { kind: 'file', size: 10, mtimeMs: 0, isLink: false } })) // no realPath
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await callTool($, 'huddle_start', { name: 'Sam' })
+  expect((await callTool($, 'huddle_share_file', { path: 'plan.md' })).result).toContain("Couldn't check")
+  expect(relay.calls.some(c => c.url === '/rooms/r1/files')).toBe(false)
+})
+
+test('a view stored before documents existed still works after the update', async ($, on) => {
+  const relay = fakeRelay(on)
+  engineBeneath(on, { displayName: 'Sam' })
+  fakeDisk(on)
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await huddle($, 'start x')
+  relay.room.files = undefined // an older relay lists no documents
+  const status = await callTool($, 'huddle_status')
+  expect(status.result).toContain('ABC-DEF')
+  expect((await callTool($, 'huddle_save_file', { file: 'plan.md' })).result).toContain('Nobody has shared')
 })
